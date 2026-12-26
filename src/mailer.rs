@@ -64,10 +64,13 @@ impl EMailer {
     }
 
     #[inline]
-    pub fn send(
+    pub async fn send(
         &self,
-        email: &Message,
+        email: Message,
     ) -> Result<lettre::transport::smtp::response::Response, lettre::transport::smtp::Error> {
-        self.mailer.send(email)
+        let mailer = self.mailer.clone();
+        tokio::task::spawn_blocking(move || mailer.send(&email))
+            .await
+            .expect("邮件发送阻塞任务意外出现 panic")
     }
 }

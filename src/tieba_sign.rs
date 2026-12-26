@@ -743,7 +743,7 @@ async fn sign_daemon(
                                 send_to,
                             ) {
                                 Ok(message) => {
-                                    if let Err(e) = mailer.send(&message) {
+                                    if let Err(e) = mailer.send(message).await {
                                         tracing::error!("发送签到失败邮件出错: `{e}`.");
                                     }
                                 }
