@@ -494,6 +494,7 @@ impl Session {
                 SignResult::Error(e) => {
                     tracing::warn!("{}吧签到失败：`{e}`.", tieba.name());
                     rest.push(tieba);
+                    rest_tieba_sign_result.push(SignResult::Error(e));
                 }
             }
             // 1--2.5s
