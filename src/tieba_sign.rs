@@ -573,10 +573,10 @@ async fn sign_daemon(
         return Err(Error::LoginFailed);
     }
 
-    // 上次的签到列表。
-    let mut last_liked_ids: HashSet<(i64, bool)> = HashSet::new();
-    // 上次签到时间（日）。
-    let mut last_sign_day: Option<_> = None;
+    // 当天已处理过的贴吧 ID 集合。
+    let mut last_liked_ids: HashSet<i64> = HashSet::new();
+    // 上次签到日期（北京时间）。
+    let mut last_sign_date: Option<jiff::civil::Date> = None;
     // 用于 5 分钟刷新登入信息的计时器。
     let mut last_login_info_refresh = current_timestamp_secs();
 
@@ -636,20 +636,20 @@ async fn sign_daemon(
 
             let today = current_timestamp_secs()
                 .in_tz("Asia/Shanghai")
-                .expect("failed to get today number.")
-                .day();
+                .expect("failed to get today date.")
+                .date();
 
             // 2. 确定本轮需要签到的贴吧
-            let to_sign = if last_sign_day != Some(today) {
+            let to_sign = if last_sign_date != Some(today) {
                 // 新的一天或首次运行，全量签到
-                tracing::info!("新的一天 (day {today})，开始签到所有贴吧。");
+                tracing::info!("新的一天 ({today})，开始签到所有贴吧。");
                 last_liked_ids.clear();
                 all_likes.clone()
             } else {
                 let new_likes: Vec<Tieba> = all_likes
                     .0
                     .iter()
-                    .filter(|t| !last_liked_ids.contains(&(t.id, t.signed())))
+                    .filter(|t| !t.signed() && !last_liked_ids.contains(&t.id))
                     .cloned()
                     .collect();
                 LikedTiebaList(new_likes)
@@ -768,9 +768,8 @@ async fn sign_daemon(
             }
 
             // 4. 更新状态
-            // NOTE: HashSet 的 extend 方法会更新旧值。
-            last_liked_ids.extend(all_likes.0.iter().map(|t| (t.id, t.signed)));
-            last_sign_day = Some(today);
+            last_liked_ids.extend(all_likes.0.iter().map(|t| t.id));
+            last_sign_date = Some(today);
         }
         // 5. 下次循环前等待 15 分。
         tracing::debug!("等待 15 分后进入下一轮...");
