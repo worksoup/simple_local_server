@@ -563,7 +563,15 @@ async fn sign_daemon(
 ) -> Result<std::convert::Infallible, Error> {
     use std::collections::HashSet;
     let session = Session::new(config.clone())?;
-    let mut login_info = session.refresh_login_info().await?;
+    let mut login_info = loop {
+        match session.refresh_login_info().await {
+            Ok(li) => break li,
+            Err(e) => {
+                tracing::error!("启动时获取登录信息失败: `{e}`，15 秒后重试...");
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            }
+        }
+    };
     if !login_info.is_login() {
         return Err(Error::LoginFailed);
     }
