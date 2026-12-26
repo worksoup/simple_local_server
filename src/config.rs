@@ -206,6 +206,58 @@ impl core::default::Default for SummaryConfig {
     }
 }
 
+impl SummaryConfig {
+    /// 检测旧版字符串格式 `tieba_sign_config.sign_result_send_to` 并使用 `toml_edit` 原地迁移，
+    /// 保留原有注释与格式。
+    ///
+    /// - 返回 `Ok(Some(migrated_toml))` 表示已完成迁移；
+    /// - 返回 `Ok(None)` 表示无需迁移；
+    /// - 返回 `Err(msg)` 表示同时存在旧版 `sign_result_send_to` 与 `alert_send_to`（冲突）或文档无法解析。
+    pub fn migrate_toml(raw: &str) -> Result<Option<String>, String> {
+        let mut doc = raw
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|e| format!("无法解析配置文件：{e}"))?;
+
+        let old_addr = doc
+            .get("tieba_sign_config")
+            .and_then(|item| item.as_table_like())
+            .and_then(|table| table.get("sign_result_send_to"))
+            .and_then(|item| item.as_str())
+            .map(str::to_owned);
+
+        let Some(old_addr) = old_addr else {
+            return Ok(None);
+        };
+
+        if doc.contains_key("alert_send_to") {
+            return Err(
+                "配置迁移失败：tieba_sign_config.sign_result_send_to 为旧版不兼容格式，但已存在 alert_send_to 字段，请手动修改配置。"
+                    .to_owned(),
+            );
+        }
+
+        doc["alert_send_to"] = toml_edit::value(old_addr);
+
+        if let Some(tieba_table) = doc
+            .get_mut("tieba_sign_config")
+            .and_then(|item| item.as_table_like_mut())
+        {
+            let mut inline = toml_edit::InlineTable::new();
+            inline.insert("mode", toml_edit::Value::from("inherit"));
+            let mut new_val = toml_edit::Value::InlineTable(inline);
+            if let Some(old_val) = tieba_table
+                .get("sign_result_send_to")
+                .and_then(|item| item.as_value())
+            {
+                *new_val.decor_mut() = old_val.decor().clone();
+            }
+            tieba_table.insert("sign_result_send_to", toml_edit::Item::Value(new_val));
+        }
+
+        Ok(Some(doc.to_string()))
+    }
+}
+
 impl TryFrom<DeSummaryConfig> for SummaryConfig {
     type Error = String;
 
@@ -613,5 +665,47 @@ sign_result_send_to = "rx@rx.com"
 "#,
         );
         assert!(res.is_err(), "旧版 sign_result_send_to 与 alert_send_to 同时存在时应报错");
+    }
+
+    #[test]
+    fn test_migrate_toml_preserves_comments_and_format() {
+        let raw = r#"# 顶部注释
+addr = "127.0.0.1:5139"
+
+# 贴吧配置注释
+[tieba_sign_config]
+bduss = "test_bduss"
+sign_result_send_to = "rx@rx.com" # 行内注释
+"#;
+        let migrated = SummaryConfig::migrate_toml(raw)
+            .expect("迁移不应失败")
+            .expect("应触发迁移");
+
+        assert!(migrated.contains("# 顶部注释"));
+        assert!(migrated.contains("# 贴吧配置注释"));
+        assert!(migrated.contains("# 行内注释"));
+        assert!(migrated.contains(r#"alert_send_to = "rx@rx.com""#));
+        assert!(migrated.contains(r#"sign_result_send_to = { mode = "inherit" }"#));
+
+        // 迁移后应可正常解析，且再次迁移为幂等无操作
+        let parsed: SummaryConfig = toml::from_str(&migrated).expect("迁移后应可正常解析");
+        assert_eq!(
+            parsed.alert_send_to.as_ref().map(|a| a.as_ref()),
+            Some("rx@rx.com")
+        );
+        assert_eq!(
+            parsed.tieba_sign_config.as_ref().unwrap().sign_result_send_to(),
+            &SignResultSendTo::Inherit
+        );
+        assert_eq!(SummaryConfig::migrate_toml(&migrated).unwrap(), None);
+
+        // 冲突场景应报错
+        let conflict = r#"
+alert_send_to = "admin@example.com"
+[tieba_sign_config]
+bduss = "test_bduss"
+sign_result_send_to = "rx@rx.com"
+"#;
+        assert!(SummaryConfig::migrate_toml(conflict).is_err());
     }
 }
