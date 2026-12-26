@@ -57,37 +57,61 @@ impl TerminalOnlyLogger {
                 _ => tracing::Level::INFO,
             })
             .unwrap_or(tracing::Level::INFO);
-        let filter = Self::get_filter(terminal_log_level);
         // 先在终端中输出日志。
-        let terminal_only_layer = tracing_subscriber::fmt::layer()
-            .with_writer(std::io::stderr.with_max_level(terminal_log_level))
-            .with_file(false)
-            .with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339())
-            .with_filter(filter.clone());
-        let terminal_only_subscriber =
-            tracing_subscriber::Registry::default().with(terminal_only_layer);
-        let terminal_only_subscriber_guard =
-            tracing::subscriber::set_default(terminal_only_subscriber);
+        let subscriber =
+            tracing_subscriber::Registry::default().with(Self::terminal_layer(terminal_log_level));
+        let guard = tracing::subscriber::set_default(subscriber);
         Self {
-            guard: terminal_only_subscriber_guard,
+            guard,
             log_level: terminal_log_level,
         }
     }
-    pub fn set_log_dir(self, log_dir: impl AsRef<Path>) -> Result<Logger, TerminalOnlyLogger> {
-        let log_dir = log_dir.as_ref();
+
+    pub fn init_global(self, log_dir: Option<impl AsRef<Path>>) -> Option<Logger> {
+        let Self {
+            guard,
+            log_level: terminal_log_level,
+        } = self;
+        let (file_layer, file_logger) = log_dir
+            .and_then(|dir| Self::file_layer(dir.as_ref(), terminal_log_level))
+            .unzip();
+        let subscriber = tracing_subscriber::Registry::default()
+            .with(file_layer)
+            .with(Self::terminal_layer(terminal_log_level));
+        // 初始化完成，使用新的日志输出。
+        drop(guard);
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("初始化 tracing 全局订阅器失败。");
+        file_logger
+    }
+
+    fn terminal_layer<S>(terminal_log_level: tracing::Level) -> impl Layer<S>
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        tracing_subscriber::fmt::layer()
+            .with_writer(std::io::stderr.with_max_level(terminal_log_level))
+            .with_file(false)
+            .with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339())
+            .with_filter(Self::get_filter(terminal_log_level))
+    }
+
+    fn file_layer<S>(
+        log_dir: &Path,
+        terminal_log_level: tracing::Level,
+    ) -> Option<(impl Layer<S> + use<S>, Logger)>
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
         if !log_dir.exists() {
             if let Err(e) = fs::create_dir_all(log_dir) {
                 tracing::warn!("无法创建日志目录 `{}`: `{}`.", log_dir.display(), e);
-                return Err(self);
+                return None;
             }
         } else if !log_dir.is_dir() {
             tracing::warn!("日志路径已存在但不是目录: `{}`.", log_dir.display());
-            return Err(self);
+            return None;
         }
-        let Self {
-            guard: guards,
-            log_level: terminal_log_level,
-        } = self;
         // 此时初始化文件日志。
         // 分为 log (info, warn, error), warn_and_error (literally), debug, trace.
         let (common_log, common_log_guard) = Self::log_file_appender(log_dir, "common.log");
@@ -97,11 +121,7 @@ impl TerminalOnlyLogger {
         let (trace_log, trace_log_guard) = Self::log_file_appender(log_dir, "trace.log");
         let mk_writer = common_log
             .with_max_level(tracing::Level::INFO)
-            .and(
-                warn_and_error_log
-                    .with_min_level(tracing::Level::WARN)
-                    .with_max_level(tracing::Level::WARN),
-            )
+            .and(warn_and_error_log.with_max_level(tracing::Level::WARN))
             .and(
                 debug_log
                     .with_min_level(tracing::Level::DEBUG)
@@ -118,25 +138,16 @@ impl TerminalOnlyLogger {
             .with_writer(mk_writer)
             .with_file(false)
             .with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339())
-            .with_filter(filter.clone());
-        let terminal_layer = tracing_subscriber::fmt::layer()
-            .with_writer(std::io::stderr.with_max_level(terminal_log_level))
-            .with_file(false)
-            .with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339())
             .with_filter(filter);
-        let subscriber = tracing_subscriber::Registry::default()
-            .with(file_layer)
-            .with(terminal_layer);
-        // 初始化完成，使用新的日志输出。
-        drop(guards);
-        tracing::subscriber::set_global_default(subscriber)
-            .expect("初始化 tracing 全局订阅器失败。");
-        Ok(Logger {
-            _common_log_guard: common_log_guard,
-            _warn_and_error_log_guard: warn_and_error_log_guard,
-            _debug_log_guard: debug_log_guard,
-            _trace_log_guard: trace_log_guard,
-        })
+        Some((
+            file_layer,
+            Logger {
+                _common_log_guard: common_log_guard,
+                _warn_and_error_log_guard: warn_and_error_log_guard,
+                _debug_log_guard: debug_log_guard,
+                _trace_log_guard: trace_log_guard,
+            },
+        ))
     }
 
     /// 日志文件，每小时更换新的写入器。

@@ -78,12 +78,14 @@ async fn main() -> anyhow::Result<()> {
             panic!()
         }
     });
-    let config = toml::from_str(&config).expect("无法解析配置文件");
+    let config: SummaryConfig = toml::from_str(&config).expect("无法解析配置文件");
+    let logger = logger.init_global(config.log_dir.as_ref());
     tracing::info!("以`{config:?}`为配置启动。");
     let SummaryConfig {
         addr,
-        log_dir,
+        log_dir: _,
         tracker_list_config,
+        alert_send_to,
         email_account,
         tieba_sign_config,
     } = config;
@@ -96,29 +98,46 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("未配置电邮发送服务。");
     }
     let tieba_sign_daemon = if let Some(tieba_sign_config) = tieba_sign_config {
-        Some(TiebaSignDaemon::run(tieba_sign_config, mailer.clone()).await)
+        Some(
+            TiebaSignDaemon::run(tieba_sign_config, mailer.clone(), alert_send_to.clone()).await,
+        )
     } else {
         tracing::warn!("未配置贴吧签到服务。");
         None
     };
-    let logger = if let Some(log_dir) = &log_dir {
-        logger.set_log_dir(log_dir)
-    } else {
-        Err(logger)
-    };
     let tracker_list_config = web::Data::new(tracker_list_config);
     let tracker_list_state = web::Data::new(tracker_merger::State::new(&tracker_list_config));
-    HttpServer::new(move || {
+    let alert_send_to_data = web::Data::new(alert_send_to.clone());
+    let server_mailer = mailer.clone();
+    let server_res = match HttpServer::new(move || {
         App::new()
             .wrap(TracingLogger::default())
             .app_data(tracker_list_config.clone())
             .app_data(tracker_list_state.clone())
+            .app_data(server_mailer.clone())
+            .app_data(alert_send_to_data.clone())
             .service(tracker_list)
     })
-    .bind(addr)?
-    .run()
-    .await?;
+    .bind(addr)
+    {
+        Ok(server) => server.run().await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = &server_res {
+        tracing::error!("HTTP 服务运行失败：`{e}`.");
+        mailer::try_send_alert(
+            (**mailer).as_ref(),
+            alert_send_to.as_ref(),
+            "本地服务监控",
+            "HTTP 服务启动或运行失败",
+            &format!("本地 HTTP 服务（{addr}）发生致命错误并退出：{e}"),
+        )
+        .await;
+    }
+    if let Some(tieba_sign_daemon) = tieba_sign_daemon {
+        tieba_sign_daemon.stop().await;
+    }
     drop(logger);
-    drop(tieba_sign_daemon);
+    server_res?;
     Ok(())
 }

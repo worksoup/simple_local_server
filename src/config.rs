@@ -36,7 +36,7 @@ use crate::utils::SensitiveString;
     derive(Debug, serde::Deserialize),
     build_fn(private, error = std::convert::Infallible),
 )]
-#[serde(from = "DeSummaryConfig")]
+#[serde(try_from = "DeSummaryConfig")]
 pub struct SummaryConfig {
     #[builder(default = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 1), 5139))
     )]
@@ -47,6 +47,15 @@ pub struct SummaryConfig {
     pub(crate) log_dir: Option<PathBuf>,
     #[builder(default)]
     pub(crate) tracker_list_config: TrackerMergerConfig,
+    #[builder(
+        setter(strip_option),
+        field(
+            ty = "Option<String>",
+            build = parse_opt_email_addr(self.alert_send_to.as_ref())
+        )
+    )]
+    #[serde(serialize_with = "opt_email_addr_serialize")]
+    pub(crate) alert_send_to: Option<lettre::Address>,
     #[builder(
         setter(strip_option),
         field(ty = "Option<DeEMailAccountConfig>",
@@ -197,11 +206,83 @@ impl core::default::Default for SummaryConfig {
     }
 }
 
-impl From<DeSummaryConfig> for SummaryConfig {
+impl TryFrom<DeSummaryConfig> for SummaryConfig {
+    type Error = String;
+
     #[inline]
-    fn from(de: DeSummaryConfig) -> Self {
-        de.build().expect("unreachable.")
+    fn try_from(mut de: DeSummaryConfig) -> Result<Self, Self::Error> {
+        if let Some(tieba) = de.tieba_sign_config.as_mut()
+            && let Some(RawSignResultSendTo::Legacy(old_addr)) = &tieba.sign_result_send_to
+        {
+            if de.alert_send_to.is_some() {
+                return Err(
+                    "配置迁移失败：tieba_sign_config.sign_result_send_to 为旧版不兼容格式，但已存在 alert_send_to 字段，请手动修改配置。"
+                        .to_owned(),
+                );
+            }
+            tracing::warn!(
+                "检测到旧版不兼容格式 tieba_sign_config.sign_result_send_to，已自动迁移至 alert_send_to 并将 sign_result_send_to 设为 inherit。"
+            );
+            de.alert_send_to = Some(old_addr.clone());
+            tieba.sign_result_send_to = Some(RawSignResultSendTo::New(SignResultSendTo::Inherit));
+        }
+        Ok(de.build().expect("unreachable."))
     }
+}
+
+mod email_addr_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(crate) fn serialize<S>(addr: &lettre::Address, s: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        s.serialize_str(addr.as_ref())
+    }
+
+    pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<lettre::Address, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum SignResultSendTo {
+    /// 不发送通知
+    None,
+    /// 继承全局 `alert_send_to`
+    #[default]
+    Inherit,
+    /// 使用指定的收件人地址
+    Custom {
+        #[serde(with = "email_addr_serde")]
+        addr: lettre::Address,
+    },
+}
+
+impl SignResultSendTo {
+    #[inline]
+    pub fn resolve<'a>(
+        &'a self,
+        alert_send_to: Option<&'a lettre::Address>,
+    ) -> Option<&'a lettre::Address> {
+        match self {
+            Self::None => None,
+            Self::Inherit => alert_send_to,
+            Self::Custom { addr } => Some(addr),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum RawSignResultSendTo {
+    New(SignResultSendTo),
+    Legacy(String),
 }
 
 #[derive(Debug, Clone, Serialize, getset2::Getset2, derive_builder::Builder)]
@@ -216,11 +297,23 @@ pub struct TiebaSignConfig {
     bduss: SensitiveString,
     #[builder(default)]
     dont_ntfy: Vec<String>,
-    #[builder(field(ty = "Option<String>", build = self.sign_result_send_to.as_ref().and_then(|addr| addr.parse().inspect_err(|e| {tracing::error!("配置的消息接收电邮地址不合法：`{e}`.")}).ok())))]
-    #[serde(serialize_with = "sign_result_send_to_serialize")]
-    sign_result_send_to: Option<lettre::Address>,
+    #[builder(field(
+        ty = "Option<RawSignResultSendTo>",
+        build = match self.sign_result_send_to.clone() {
+            Some(RawSignResultSendTo::New(v)) => v,
+            Some(RawSignResultSendTo::Legacy(_)) | None => SignResultSendTo::Inherit,
+        }
+    ))]
+    sign_result_send_to: SignResultSendTo,
 }
-fn sign_result_send_to_serialize<S>(addr: &Option<lettre::Address>, s: S) -> Result<S::Ok, S::Error>
+fn parse_opt_email_addr(addr: Option<&String>) -> Option<lettre::Address> {
+    addr.and_then(|addr| {
+        addr.parse()
+            .inspect_err(|e| tracing::error!("配置的消息接收电邮地址不合法：`{e}`."))
+            .ok()
+    })
+}
+fn opt_email_addr_serialize<S>(addr: &Option<lettre::Address>, s: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
@@ -236,7 +329,7 @@ impl TiebaSignConfig {
     pub const fn new(
         bduss: SensitiveString,
         dont_ntfy: Vec<String>,
-        sign_result_send_to: Option<lettre::Address>,
+        sign_result_send_to: SignResultSendTo,
     ) -> Self {
         Self {
             bduss,
@@ -425,5 +518,100 @@ ttl = 10
 
         assert!(deserialized.urls.is_empty());
         assert_eq!(deserialized.ttl, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn test_sign_result_send_to_variants() {
+        let none_cfg: SummaryConfig = toml::from_str(
+            r#"
+[tieba_sign_config]
+bduss = "test_bduss"
+sign_result_send_to = { mode = "none" }
+"#,
+        )
+        .expect("反序列化 none 失败");
+        assert_eq!(
+            none_cfg.tieba_sign_config.as_ref().unwrap().sign_result_send_to(),
+            &SignResultSendTo::None
+        );
+
+        let inherit_cfg: SummaryConfig = toml::from_str(
+            r#"
+alert_send_to = "admin@example.com"
+
+[tieba_sign_config]
+bduss = "test_bduss"
+sign_result_send_to = { mode = "inherit" }
+"#,
+        )
+        .expect("反序列化 inherit 失败");
+        let tieba = inherit_cfg.tieba_sign_config.as_ref().unwrap();
+        assert_eq!(tieba.sign_result_send_to(), &SignResultSendTo::Inherit);
+        assert_eq!(
+            tieba
+                .sign_result_send_to()
+                .resolve(inherit_cfg.alert_send_to.as_ref())
+                .map(|a| a.as_ref()),
+            Some("admin@example.com")
+        );
+
+        let custom_cfg: SummaryConfig = toml::from_str(
+            r#"
+alert_send_to = "admin@example.com"
+
+[tieba_sign_config]
+bduss = "test_bduss"
+sign_result_send_to = { mode = "custom", addr = "rx@rx.com" }
+"#,
+        )
+        .expect("反序列化 custom 失败");
+        let tieba = custom_cfg.tieba_sign_config.as_ref().unwrap();
+        assert_eq!(
+            tieba
+                .sign_result_send_to()
+                .resolve(custom_cfg.alert_send_to.as_ref())
+                .map(|a| a.as_ref()),
+            Some("rx@rx.com")
+        );
+    }
+
+    #[test]
+    fn test_legacy_sign_result_send_to_migration() {
+        let migrated: SummaryConfig = toml::from_str(
+            r#"
+[tieba_sign_config]
+bduss = "test_bduss"
+sign_result_send_to = "rx@rx.com"
+"#,
+        )
+        .expect("旧版配置迁移应当成功");
+
+        assert_eq!(
+            migrated.alert_send_to.as_ref().map(|a| a.as_ref()),
+            Some("rx@rx.com")
+        );
+        let tieba = migrated.tieba_sign_config.as_ref().unwrap();
+        assert_eq!(tieba.sign_result_send_to(), &SignResultSendTo::Inherit);
+        assert_eq!(
+            tieba
+                .sign_result_send_to()
+                .resolve(migrated.alert_send_to.as_ref())
+                .map(|a| a.as_ref()),
+            Some("rx@rx.com")
+        );
+    }
+
+    #[test]
+    fn test_legacy_sign_result_send_to_conflict_with_alert_send_to() {
+        let res: Result<SummaryConfig, _> = toml::from_str(
+            r#"
+alert_send_to = "admin@example.com"
+
+[tieba_sign_config]
+bduss = "test_bduss"
+sign_result_send_to = "rx@rx.com"
+"#,
+        );
+        assert!(res.is_err(), "旧版 sign_result_send_to 与 alert_send_to 同时存在时应报错");
     }
 }

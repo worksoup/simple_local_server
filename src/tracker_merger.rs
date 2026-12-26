@@ -30,23 +30,28 @@
 use std::{
     collections::{HashMap, HashSet},
     str::FromStr,
+    sync::{Arc, Mutex},
 };
 
 use actix_web::web;
 use moka::future::Cache;
 use tracing::{debug, error, info, instrument, warn};
 
-use crate::{config::TrackerMergerConfig, error::ResultUtils};
+use crate::{config::TrackerMergerConfig, error::ResultUtils, mailer::EMailer};
 
 /// 应用程序状态结构体
 /// 包含所有Tracker列表源的缓存实例
 /// 每个URL源对应一个独立的缓存
 #[derive(Clone)]
 pub struct State {
+    /// 复用的HTTP客户端实例
+    client: reqwest::Client,
     /// URL源到其缓存的映射
     /// Key: Tracker列表源的URL
     /// Value: 缓存实例，缓存键为()，值为从该源获取的Tracker URL集合
     caches: HashMap<url::Url, Cache<(), HashSet<url::Url>>>,
+    /// 上次发送“所有源失败”告警的单调时间（24 小时冷却）
+    last_all_failed_alert: Arc<Mutex<Option<tokio::time::Instant>>>,
 }
 
 impl State {
@@ -61,7 +66,7 @@ impl State {
         // 为每个URL源创建缓存实例
         for (url, ttl) in config.urls() {
             // 使用URL特定的TTL或全局默认TTL
-            let ttl = ttl.unwrap_or(config.ttl().clone());
+            let ttl = ttl.unwrap_or(*config.ttl());
             // 构建缓存：设置TTL和最大容量
             let cache = Cache::builder()
                 .time_to_live(ttl) // 缓存生存时间
@@ -82,14 +87,32 @@ impl State {
             "Tracker列表状态初始化完成，共创建 {} 个缓存实例",
             cache_count
         );
-        Self { caches }
+        Self {
+            client: reqwest::Client::new(),
+            caches,
+            last_all_failed_alert: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn should_send_all_failed_alert(&self) -> bool {
+        const COOLDOWN: std::time::Duration = std::time::Duration::from_hours(24);
+        let mut last = self
+            .last_all_failed_alert
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = tokio::time::Instant::now();
+        if last.is_none_or(|t| now.duration_since(t) >= COOLDOWN) {
+            *last = Some(now);
+            true
+        } else {
+            false
+        }
     }
 
     /// 获取指定URL源的Tracker列表
     /// 优先从缓存读取，缓存未命中则从网络获取并缓存结果
     ///
     /// # 参数
-    /// - `client`: HTTP客户端实例
     /// - `url`: Tracker列表源的URL
     ///
     /// # 返回值
@@ -97,12 +120,11 @@ impl State {
     /// - `Err(reqwest::Error)`: HTTP请求或解析失败
     #[instrument(
         name = "获取Tracker列表",
-        skip(self, client),
+        skip(self),
         fields(url = %url)
     )]
     pub async fn get_tracker_list(
         &self,
-        client: &reqwest::Client,
         url: &url::Url,
     ) -> Result<HashSet<url::Url>, reqwest::Error> {
         // 检查是否有该URL源的缓存配置
@@ -127,7 +149,7 @@ impl State {
         let mut invalid_count = 0;
 
         // 发送HTTP GET请求获取Tracker列表文本
-        let res = client.get(url.clone()).send().await?;
+        let res = self.client.get(url.clone()).send().await?;
 
         // 读取响应文本，使用log_ok记录可能的错误但继续处理
         if let Some(text) = res.text().await.log_ok() {
@@ -171,24 +193,24 @@ impl State {
 
 #[instrument(
     name = "处理Tracker列表请求",
-    skip(config, state),
+    skip(config, state, mailer, alert_send_to),
     fields(config_sources = config.urls().len())
 )]
 #[actix_web::get("/tracker_list")]
 async fn tracker_list(
     config: web::Data<TrackerMergerConfig>,
     state: web::Data<State>,
+    mailer: web::Data<Option<EMailer>>,
+    alert_send_to: web::Data<Option<lettre::Address>>,
 ) -> impl actix_web::Responder {
     info!("收到Tracker列表请求");
 
-    // 创建HTTP客户端
-    let client = reqwest::Client::new();
     let mut requests = Vec::new();
 
     // 为每个配置的URL源创建异步获取任务
     for url in config.get_ref().urls().keys() {
         debug!("准备从 {} 获取Tracker列表", url);
-        let job = state.get_tracker_list(&client, url);
+        let job = state.get_tracker_list(url);
         requests.push(job);
     }
 
@@ -227,6 +249,22 @@ async fn tracker_list(
 
     if total_trackers.is_empty() && failed_sources > 0 {
         warn!("所有Tracker源获取都失败了，返回空列表");
+        if state.should_send_all_failed_alert() {
+            let mailer = mailer.clone();
+            let alert_send_to = alert_send_to.clone();
+            tokio::spawn(async move {
+                crate::mailer::try_send_alert(
+                    (**mailer).as_ref(),
+                    (**alert_send_to).as_ref(),
+                    "Tracker 合并服务",
+                    "所有 Tracker 源拉取失败",
+                    &format!(
+                        "全部 {failed_sources} 个 Tracker 源均拉取失败，当前返回空列表，请检查网络或上游源配置。"
+                    ),
+                )
+                .await;
+            });
+        }
     }
 
     // 将结果集合转换为纯文本格式，每行一个URL
