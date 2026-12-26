@@ -102,3 +102,35 @@ impl From<String> for SensitiveString {
         Self(value)
     }
 }
+
+pub struct HtmlEscaped<'a>(pub &'a str);
+
+impl Display for HtmlEscaped<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        for ch in self.0.chars() {
+            match ch {
+                '&' => f.write_str("&amp;")?,
+                '<' => f.write_str("&lt;")?,
+                '>' => f.write_str("&gt;")?,
+                '"' => f.write_str("&quot;")?,
+                '\'' => f.write_str("&#x27;")?,
+                _ => write!(f, "{ch}")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HtmlEscaped;
+
+    #[test]
+    fn test_html_escaped() {
+        assert_eq!(
+            HtmlEscaped(r#"<script>alert("x" & 'y')</script>"#).to_string(),
+            "&lt;script&gt;alert(&quot;x&quot; &amp; &#x27;y&#x27;)&lt;/script&gt;"
+        );
+        assert_eq!(HtmlEscaped("普通贴吧名").to_string(), "普通贴吧名");
+    }
+}

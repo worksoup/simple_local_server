@@ -798,16 +798,19 @@ fn build_failure_notification_email(
         .join("\n");
 
     // HTML 版本：表格，贴吧名称超链接到其主页
+    use std::fmt::Write;
     let mut html_body = String::from(
         "<table border='1' cellpadding='5' cellspacing='0' style='border-collapse:collapse;'>\
          <tr><th>贴吧名称</th><th>失败原因</th></tr>",
     );
     for (name, reason) in failure_msgs {
-        let encoded_name: String = percent_encode(name).collect();
-        let url = format!("https://tieba.baidu.com/f?kw={encoded_name}");
-        html_body.push_str(&format!(
-            "<tr><td><a href=\"{url}\">{name}</a></td><td>{reason}</td></tr>"
-        ));
+        let encoded_name = percent_encode(name);
+        let escaped_name = crate::utils::HtmlEscaped(name);
+        let escaped_reason = crate::utils::HtmlEscaped(reason);
+        let _ = write!(
+            html_body,
+            "<tr><td><a href=\"https://tieba.baidu.com/f?kw={encoded_name}\">{escaped_name}</a></td><td>{escaped_reason}</td></tr>"
+        );
     }
     html_body.push_str("</table>");
 
