@@ -679,8 +679,8 @@ async fn sign_daemon(
     let mut last_liked_ids: HashSet<i64> = HashSet::new();
     // 上次签到日期（北京时间）。
     let mut last_sign_date: Option<jiff::civil::Date> = None;
-    // 用于 5 分钟刷新登入信息的计时器。
-    let mut last_login_info_refresh = current_timestamp_secs();
+    // 用于 5 分钟刷新登入信息的单调计时器。
+    let mut last_login_info_refresh = tokio::time::Instant::now();
     // 连续 10 小时无法拉取关注列表或刷新登录信息时触发告警。
     let mut loop_failure_tracker = FailureDurationTracker::new(FAILURE_ALERT_DURATION);
 
@@ -691,10 +691,9 @@ async fn sign_daemon(
     async fn check_and_refresh_login_info(
         session: &Session,
         login_info: &mut LoginInfo,
-        last_refresh: &mut jiff::Timestamp,
+        last_refresh: &mut tokio::time::Instant,
     ) -> Result<Option<bool>, Error> {
-        let now = current_timestamp_secs();
-        if now.duration_since(*last_refresh) > jiff::SignedDuration::from_mins(5) {
+        if last_refresh.elapsed() > std::time::Duration::from_mins(5) {
             tracing::debug!("刷新登录信息……");
             match session.refresh_login_info().await {
                 Ok(li) => {
@@ -702,7 +701,7 @@ async fn sign_daemon(
                         return Err(Error::LoginFailed);
                     }
                     *login_info = li;
-                    *last_refresh = current_timestamp_secs();
+                    *last_refresh = tokio::time::Instant::now();
                     Ok(Some(true))
                 }
                 Err(e) => {
@@ -713,10 +712,6 @@ async fn sign_daemon(
         } else {
             Ok(Some(false))
         }
-    }
-
-    fn current_timestamp_secs() -> jiff::Timestamp {
-        jiff::Timestamp::now()
     }
 
     loop {
@@ -773,7 +768,7 @@ async fn sign_daemon(
             };
             loop_failure_tracker.reset();
 
-            let today = current_timestamp_secs()
+            let today = jiff::Timestamp::now()
                 .in_tz("Asia/Shanghai")
                 .expect("failed to get today date.")
                 .date();
