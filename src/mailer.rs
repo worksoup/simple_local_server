@@ -73,4 +73,47 @@ impl EMailer {
             .await
             .expect("邮件发送阻塞任务意外出现 panic")
     }
+
+    pub async fn send_alert(
+        &self,
+        to_addr: &lettre::Address,
+        sender_name: &str,
+        subject: &str,
+        body: &str,
+    ) {
+        use lettre::message::Mailbox;
+        match Message::builder()
+            .from(Mailbox::new(
+                Some(sender_name.to_owned()),
+                self.sender_addr.clone(),
+            ))
+            .to(Mailbox::new(Some("管理员".to_owned()), to_addr.clone()))
+            .subject(subject)
+            .body(body.to_owned())
+        {
+            Ok(message) => {
+                if let Err(e) = self.send(message).await {
+                    tracing::error!("发送告警邮件 `{subject}` 出错: `{e}`.");
+                }
+            }
+            Err(e) => tracing::error!("构建告警邮件 `{subject}` 出错: `{e}`."),
+        }
+    }
+}
+
+pub async fn try_send_alert(
+    mailer: Option<&EMailer>,
+    to_addr: Option<&lettre::Address>,
+    sender_name: &str,
+    subject: &str,
+    body: &str,
+) {
+    match (mailer, to_addr) {
+        (Some(mailer), Some(to_addr)) => {
+            mailer.send_alert(to_addr, sender_name, subject, body).await;
+        }
+        (None, Some(_)) => tracing::warn!("无法发送告警邮件 `{subject}`：未配置 Mailer."),
+        (Some(_), None) => tracing::warn!("无法发送告警邮件 `{subject}`：未配置告警收件人。"),
+        (None, None) => tracing::warn!("无法发送告警邮件 `{subject}`：未配置 Mailer 与告警收件人。"),
+    }
 }

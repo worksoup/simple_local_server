@@ -708,7 +708,7 @@ async fn sign_daemon(
                         rest.0.iter().map(|t| &t.name).collect::<Vec<_>>()
                     );
                 }
-                match (mailer, session.config.sign_result_send_to().as_ref()) {
+                match (mailer, session.config.sign_result_send_to().resolve(None)) {
                     (Some(mailer), Some(send_to)) => {
                         let mut failure_msgs = Vec::new();
                         for (tieba, result) in rest
@@ -839,7 +839,8 @@ mod tests {
     #[tracing::instrument]
     fn get_new_session() -> Session {
         let bduss = std::env::var("BDUSS").expect("此测试需设置 `BDUSS` 环境变量。");
-        let config = TiebaSignConfig::new(bduss.into(), vec![], None);
+        let config =
+            TiebaSignConfig::new(bduss.into(), vec![], crate::config::SignResultSendTo::None);
         Session::new(config).expect("Session 构建失败。")
     }
 

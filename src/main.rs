@@ -85,6 +85,7 @@ async fn main() -> anyhow::Result<()> {
         addr,
         log_dir: _,
         tracker_list_config,
+        alert_send_to,
         email_account,
         tieba_sign_config,
     } = config;
@@ -104,19 +105,33 @@ async fn main() -> anyhow::Result<()> {
     };
     let tracker_list_config = web::Data::new(tracker_list_config);
     let tracker_list_state = web::Data::new(tracker_merger::State::new(&tracker_list_config));
-    HttpServer::new(move || {
+    let server_res = match HttpServer::new(move || {
         App::new()
             .wrap(TracingLogger::default())
             .app_data(tracker_list_config.clone())
             .app_data(tracker_list_state.clone())
             .service(tracker_list)
     })
-    .bind(addr)?
-    .run()
-    .await?;
+    .bind(addr)
+    {
+        Ok(server) => server.run().await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = &server_res {
+        tracing::error!("HTTP 服务运行失败：`{e}`.");
+        mailer::try_send_alert(
+            (**mailer).as_ref(),
+            alert_send_to.as_ref(),
+            "本地服务监控",
+            "HTTP 服务启动或运行失败",
+            &format!("本地 HTTP 服务（{addr}）发生致命错误并退出：{e}"),
+        )
+        .await;
+    }
     if let Some(tieba_sign_daemon) = tieba_sign_daemon {
         tieba_sign_daemon.stop().await;
     }
     drop(logger);
+    server_res?;
     Ok(())
 }
