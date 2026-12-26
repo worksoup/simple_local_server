@@ -407,12 +407,9 @@ impl Session {
         let mut next_page = Some(const { NonZeroUsize::new(1).expect("字面值构建失败。") });
         let mut likes = Vec::new();
         while let Some(page) = next_page {
-            if let Ok(mut list) = self.get_liked_tieba_list_pn(page).await {
-                next_page = list.next_page();
-                likes.append(list.list_mut());
-            } else {
-                next_page = None;
-            }
+            let mut list = self.get_liked_tieba_list_pn(page).await?;
+            next_page = list.next_page();
+            likes.append(list.list_mut());
             // 0.5--1.5s
             random_delay(500..=1500).await;
         }
@@ -617,6 +614,12 @@ async fn sign_daemon(
     loop {
         // 1. 获取全部喜欢的贴吧
         'r#continue: {
+            if check_and_refresh_login_info(&session, &mut login_info, &mut last_login_info_refresh)
+                .await
+                .is_err()
+            {
+                break 'r#continue;
+            }
             let all_likes = match session.get_all_liked_tieba().await {
                 Ok(r) => r,
                 Err(e) => {
