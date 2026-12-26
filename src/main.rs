@@ -107,11 +107,15 @@ async fn main() -> anyhow::Result<()> {
     };
     let tracker_list_config = web::Data::new(tracker_list_config);
     let tracker_list_state = web::Data::new(tracker_merger::State::new(&tracker_list_config));
+    let alert_send_to_data = web::Data::new(alert_send_to.clone());
+    let server_mailer = mailer.clone();
     let server_res = match HttpServer::new(move || {
         App::new()
             .wrap(TracingLogger::default())
             .app_data(tracker_list_config.clone())
             .app_data(tracker_list_state.clone())
+            .app_data(server_mailer.clone())
+            .app_data(alert_send_to_data.clone())
             .service(tracker_list)
     })
     .bind(addr)

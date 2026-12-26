@@ -30,13 +30,14 @@
 use std::{
     collections::{HashMap, HashSet},
     str::FromStr,
+    sync::{Arc, Mutex},
 };
 
 use actix_web::web;
 use moka::future::Cache;
 use tracing::{debug, error, info, instrument, warn};
 
-use crate::{config::TrackerMergerConfig, error::ResultUtils};
+use crate::{config::TrackerMergerConfig, error::ResultUtils, mailer::EMailer};
 
 /// 应用程序状态结构体
 /// 包含所有Tracker列表源的缓存实例
@@ -49,6 +50,8 @@ pub struct State {
     /// Key: Tracker列表源的URL
     /// Value: 缓存实例，缓存键为()，值为从该源获取的Tracker URL集合
     caches: HashMap<url::Url, Cache<(), HashSet<url::Url>>>,
+    /// 上次发送“所有源失败”告警的单调时间（24 小时冷却）
+    last_all_failed_alert: Arc<Mutex<Option<tokio::time::Instant>>>,
 }
 
 impl State {
@@ -87,6 +90,22 @@ impl State {
         Self {
             client: reqwest::Client::new(),
             caches,
+            last_all_failed_alert: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn should_send_all_failed_alert(&self) -> bool {
+        const COOLDOWN: std::time::Duration = std::time::Duration::from_hours(24);
+        let mut last = self
+            .last_all_failed_alert
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = tokio::time::Instant::now();
+        if last.is_none_or(|t| now.duration_since(t) >= COOLDOWN) {
+            *last = Some(now);
+            true
+        } else {
+            false
         }
     }
 
@@ -174,13 +193,15 @@ impl State {
 
 #[instrument(
     name = "处理Tracker列表请求",
-    skip(config, state),
+    skip(config, state, mailer, alert_send_to),
     fields(config_sources = config.urls().len())
 )]
 #[actix_web::get("/tracker_list")]
 async fn tracker_list(
     config: web::Data<TrackerMergerConfig>,
     state: web::Data<State>,
+    mailer: web::Data<Option<EMailer>>,
+    alert_send_to: web::Data<Option<lettre::Address>>,
 ) -> impl actix_web::Responder {
     info!("收到Tracker列表请求");
 
@@ -228,6 +249,22 @@ async fn tracker_list(
 
     if total_trackers.is_empty() && failed_sources > 0 {
         warn!("所有Tracker源获取都失败了，返回空列表");
+        if state.should_send_all_failed_alert() {
+            let mailer = mailer.clone();
+            let alert_send_to = alert_send_to.clone();
+            tokio::spawn(async move {
+                crate::mailer::try_send_alert(
+                    (**mailer).as_ref(),
+                    (**alert_send_to).as_ref(),
+                    "Tracker 合并服务",
+                    "所有 Tracker 源拉取失败",
+                    &format!(
+                        "全部 {failed_sources} 个 Tracker 源均拉取失败，当前返回空列表，请检查网络或上游源配置。"
+                    ),
+                )
+                .await;
+            });
+        }
     }
 
     // 将结果集合转换为纯文本格式，每行一个URL
