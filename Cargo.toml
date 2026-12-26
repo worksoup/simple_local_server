@@ -27,40 +27,6 @@ edition = "2024"
 description = "Simple local server: Tieba sign daemon & tracker merger"
 license = "MIT"
 
-[dependencies]
-actix-web = "4"
-anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-#cookie_store = "0.22"
-derive_builder = "0.20"
-futures = "0.3"
-getset2 = "0.4"
-hex = "0.4"
-http = "1.4"
-jiff = "0.2"
-lettre = "0.11"
-md5 = "0.8"
-moka = { version = "0.12", features = ["future"] }
-percent-encoding = "2.3"
-rand = "0.10"
-reqwest = { version = "0.13", default-features = false, features = ["charset", "system-proxy", "native-tls", "http2", "cookies", "json", "form"] }
-reqwest_cookie_store = "0.10"
-serde = { version = "1", features = ["derive"] }
-thiserror = "2.0"
-tokio = { version = "1", features = ["full"] }
-tokio-util = "0.7"
-toml = "1.1"
-tracing = { version = "0.1", features = ["log"] }
-tracing-actix-web = "0.7"
-tracing-appender = "0.2"
-tracing-log = "0.2"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "local-time"] }
-url = "2.5"
-
-[dev-dependencies]
-# for tieba sign test, need to store `BDUSS`.
-dotenvy = "0.15"
-
 [package.metadata.deb]
 maintainer-scripts = "systemd-units/"
 systemd-units = [
@@ -73,3 +39,37 @@ assets = [
     ["target/release/simple_local_server", "usr/bin/", "755"],
     ["sl-server.toml", "etc/sl-server/sl-server.toml.example", "644"],
 ]
+
+[dependencies]
+actix-web = "4"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+#cookie_store = "0.22"
+derive_builder = "0.20"
+futures = "0.3"
+getset2 = "0.4"
+hex = "0.4"
+http = "1"
+jiff = "1"
+lettre = "0.11"
+md5 = "0.8"
+moka = { version = "0.12", features = ["future"] }
+percent-encoding = "2.3"
+rand = "0.10"
+reqwest = { version = "0.13", default-features = false, features = ["charset", "system-proxy", "native-tls", "http2", "cookies", "json", "form"] }
+reqwest_cookie_store = "0.10"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+toml = "1"
+tracing = { version = "0.1", features = ["log"] }
+tracing-actix-web = "0.7"
+tracing-appender = "0.2"
+tracing-log = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "local-time"] }
+url = "2"
+
+[dev-dependencies]
+# for tieba sign test, need to store `BDUSS`.
+dotenvy = "0.15"

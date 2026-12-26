@@ -61,7 +61,7 @@ impl State {
         // 为每个URL源创建缓存实例
         for (url, ttl) in config.urls() {
             // 使用URL特定的TTL或全局默认TTL
-            let ttl = ttl.unwrap_or(config.ttl().clone());
+            let ttl = ttl.unwrap_or(*config.ttl());
             // 构建缓存：设置TTL和最大容量
             let cache = Cache::builder()
                 .time_to_live(ttl) // 缓存生存时间
