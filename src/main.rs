@@ -78,7 +78,9 @@ async fn main() -> anyhow::Result<()> {
             panic!()
         }
     });
-    let config: SummaryConfig = toml::from_str(&config).expect("无法解析配置文件");
+    let migrated_config = SummaryConfig::migrate_toml(&config).expect("配置文件迁移失败");
+    let config: SummaryConfig =
+        toml::from_str(migrated_config.as_deref().unwrap_or(&config)).expect("无法解析配置文件");
     let logger = logger.init_global(config.log_dir.as_ref());
     tracing::info!("以`{config:?}`为配置启动。");
     let SummaryConfig {
@@ -96,6 +98,29 @@ async fn main() -> anyhow::Result<()> {
     }));
     if mailer.is_none() {
         tracing::warn!("未配置电邮发送服务。");
+    }
+    if let Some(migrated) = migrated_config {
+        tracing::warn!(
+            "检测到旧版 sign_result_send_to 配置，已自动迁移至 alert_send_to，正在写回 `{}`。",
+            config_path.display()
+        );
+        if let Err(e) = fs::write(&config_path, &migrated) {
+            tracing::warn!(
+                "无法将迁移后的配置写回 `{}`：`{e}`，将继续使用内存中的迁移配置运行。",
+                config_path.display()
+            );
+            mailer::try_send_alert(
+                (**mailer).as_ref(),
+                alert_send_to.as_ref(),
+                "本地服务监控",
+                "迁移后的配置文件写回失败",
+                &format!(
+                    "检测到旧版 sign_result_send_to 配置并已在内存中自动迁移，但写回 `{}` 失败：{e}\n程序将继续以迁移后的配置运行，请人工检查文件权限或手动更新配置。",
+                    config_path.display()
+                ),
+            )
+            .await;
+        }
     }
     let tieba_sign_daemon = if let Some(tieba_sign_config) = tieba_sign_config {
         Some(
