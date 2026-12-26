@@ -98,7 +98,9 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("未配置电邮发送服务。");
     }
     let tieba_sign_daemon = if let Some(tieba_sign_config) = tieba_sign_config {
-        Some(TiebaSignDaemon::run(tieba_sign_config, mailer.clone()).await)
+        Some(
+            TiebaSignDaemon::run(tieba_sign_config, mailer.clone(), alert_send_to.clone()).await,
+        )
     } else {
         tracing::warn!("未配置贴吧签到服务。");
         None

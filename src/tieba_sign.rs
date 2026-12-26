@@ -532,17 +532,66 @@ impl TiebaSignDaemon {
     pub async fn run(
         config: TiebaSignConfig,
         emailer: actix_web::web::Data<Option<EMailer>>,
+        alert_send_to: Option<lettre::Address>,
     ) -> Self {
         let token = tokio_util::sync::CancellationToken::new();
         let cloned_token = token.clone();
+        let send_to = config
+            .sign_result_send_to()
+            .resolve(alert_send_to.as_ref())
+            .cloned();
+        let inner_emailer = emailer.clone();
+        let inner_send_to = send_to.clone();
+        let inner = tokio::spawn(async move {
+            sign_daemon(config, (**inner_emailer).as_ref(), inner_send_to.as_ref()).await
+        });
+        let abort_handle = inner.abort_handle();
         let join_handle = tokio::spawn(async move {
             tokio::select! {
-                e = sign_daemon(config, (**emailer).as_ref()) => {
-                    let e = e.expect_err("unreachable.");
-                    tracing::error!("贴吧签到服务运行失败：`{e}`.");
+                res = inner => {
+                    match res {
+                        Ok(Err(e)) => {
+                            tracing::error!("贴吧签到服务运行失败：`{e}`.");
+                            let (subject, body) = match &e {
+                                Error::LoginFailed => (
+                                    "贴吧签到服务登录失效",
+                                    "贴吧账号登录已失效，签到服务已停止。请重新获取并更新配置中的 BDUSS 后重启服务。".to_owned(),
+                                ),
+                                _ => (
+                                    "贴吧签到服务异常退出",
+                                    format!("贴吧签到服务因错误退出：{e}"),
+                                ),
+                            };
+                            crate::mailer::try_send_alert(
+                                (**emailer).as_ref(),
+                                send_to.as_ref(),
+                                "贴吧签到助手",
+                                subject,
+                                &body,
+                            )
+                            .await;
+                        }
+                        Ok(Ok(never)) => match never {},
+                        Err(join_err) if join_err.is_panic() => {
+                            let panic_msg = panic_payload_to_string(join_err.into_panic());
+                            tracing::error!("贴吧签到服务发生 panic：`{panic_msg}`.");
+                            crate::mailer::try_send_alert(
+                                (**emailer).as_ref(),
+                                send_to.as_ref(),
+                                "贴吧签到助手",
+                                "贴吧签到服务发生 panic",
+                                &format!("贴吧签到后台任务发生 panic 并已停止，请检查日志并人工介入：\n{panic_msg}"),
+                            )
+                            .await;
+                        }
+                        Err(join_err) => {
+                            tracing::error!("贴吧签到服务任务异常终止：`{join_err}`.");
+                        }
+                    }
                 }
                 _ = cloned_token.cancelled() => {
-                    tracing::error!("贴吧签到服务运行已停止。");
+                    abort_handle.abort();
+                    tracing::info!("贴吧签到服务运行已停止。");
                 }
             }
         });
@@ -553,18 +602,71 @@ impl TiebaSignDaemon {
     }
 }
 
+fn panic_payload_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "未知 panic 信息".to_owned()
+    }
+}
+
+struct FailureDurationTracker {
+    threshold: std::time::Duration,
+    first_failure_at: Option<tokio::time::Instant>,
+}
+
+impl FailureDurationTracker {
+    const fn new(threshold: std::time::Duration) -> Self {
+        Self {
+            threshold,
+            first_failure_at: None,
+        }
+    }
+
+    fn record_failure(&mut self) -> bool {
+        let now = tokio::time::Instant::now();
+        let first = self.first_failure_at.get_or_insert(now);
+        if now.duration_since(*first) >= self.threshold {
+            self.first_failure_at = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reset(&mut self) {
+        self.first_failure_at = None;
+    }
+}
+
 #[tracing::instrument(skip_all)]
 async fn sign_daemon(
     config: TiebaSignConfig,
     mailer: Option<&EMailer>,
+    send_to: Option<&lettre::Address>,
 ) -> Result<std::convert::Infallible, Error> {
     use std::collections::HashSet;
+    const FAILURE_ALERT_DURATION: std::time::Duration = std::time::Duration::from_hours(10);
+
     let session = Session::new(config.clone())?;
+    let mut startup_failure_tracker = FailureDurationTracker::new(FAILURE_ALERT_DURATION);
     let mut login_info = loop {
         match session.refresh_login_info().await {
             Ok(li) => break li,
             Err(e) => {
                 tracing::error!("启动时获取登录信息失败: `{e}`，15 秒后重试...");
+                if startup_failure_tracker.record_failure() {
+                    crate::mailer::try_send_alert(
+                        mailer,
+                        send_to,
+                        "贴吧签到助手",
+                        "贴吧签到服务持续无法启动",
+                        &format!("贴吧签到服务已连续 10 小时无法获取登录信息，最近一次错误：{e}"),
+                    )
+                    .await;
+                }
                 tokio::time::sleep(std::time::Duration::from_secs(15)).await;
             }
         }
@@ -579,31 +681,37 @@ async fn sign_daemon(
     let mut last_sign_date: Option<jiff::civil::Date> = None;
     // 用于 5 分钟刷新登入信息的计时器。
     let mut last_login_info_refresh = current_timestamp_secs();
+    // 连续 10 小时无法拉取关注列表或刷新登录信息时触发告警。
+    let mut loop_failure_tracker = FailureDurationTracker::new(FAILURE_ALERT_DURATION);
 
     /// 辅助函数：检查并刷新登入信息。
-    /// 如果出错返回 `Err(())`, 否则刷新返回 `Ok(true)`, 未刷新返回 `Ok(false)`.
+    /// 刷新成功返回 `Ok(Some(true))`，未到刷新时间返回 `Ok(Some(false))`，
+    /// 网络出错返回 `Ok(None)`，明确未登录返回 `Err(Error::LoginFailed)`。
     #[tracing::instrument]
     async fn check_and_refresh_login_info(
         session: &Session,
         login_info: &mut LoginInfo,
         last_refresh: &mut jiff::Timestamp,
-    ) -> Result<bool, ()> {
+    ) -> Result<Option<bool>, Error> {
         let now = current_timestamp_secs();
         if now.duration_since(*last_refresh) > jiff::SignedDuration::from_mins(5) {
             tracing::debug!("刷新登录信息……");
             match session.refresh_login_info().await {
                 Ok(li) => {
+                    if !li.is_login() {
+                        return Err(Error::LoginFailed);
+                    }
                     *login_info = li;
                     *last_refresh = current_timestamp_secs();
-                    Ok(true)
+                    Ok(Some(true))
                 }
                 Err(e) => {
                     tracing::error!("刷新登入信息失败: `{e}`.");
-                    Err(())
+                    Ok(None)
                 }
             }
         } else {
-            Ok(false)
+            Ok(Some(false))
         }
     }
 
@@ -615,24 +723,55 @@ async fn sign_daemon(
         // 1. 获取全部喜欢的贴吧
         'r#continue: {
             if check_and_refresh_login_info(&session, &mut login_info, &mut last_login_info_refresh)
-                .await
-                .is_err()
+                .await?
+                .is_none()
             {
+                if loop_failure_tracker.record_failure() {
+                    crate::mailer::try_send_alert(
+                        mailer,
+                        send_to,
+                        "贴吧签到助手",
+                        "贴吧签到服务持续异常",
+                        "贴吧签到服务已连续 10 小时无法刷新登录信息，请检查网络或百度接口状态。",
+                    )
+                    .await;
+                }
                 break 'r#continue;
             }
             let all_likes = match session.get_all_liked_tieba().await {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::error!("获取已关注贴吧列表失败: `{e}`.");
+                    if loop_failure_tracker.record_failure() {
+                        crate::mailer::try_send_alert(
+                            mailer,
+                            send_to,
+                            "贴吧签到助手",
+                            "贴吧签到服务持续异常",
+                            &format!("贴吧签到服务已连续 10 小时无法获取已关注贴吧列表，最近一次错误：{e}"),
+                        )
+                        .await;
+                    }
                     break 'r#continue;
                 }
             };
             if check_and_refresh_login_info(&session, &mut login_info, &mut last_login_info_refresh)
-                .await
-                .is_err()
+                .await?
+                .is_none()
             {
+                if loop_failure_tracker.record_failure() {
+                    crate::mailer::try_send_alert(
+                        mailer,
+                        send_to,
+                        "贴吧签到助手",
+                        "贴吧签到服务持续异常",
+                        "贴吧签到服务已连续 10 小时无法刷新登录信息，请检查网络或百度接口状态。",
+                    )
+                    .await;
+                }
                 break 'r#continue;
             };
+            loop_failure_tracker.reset();
 
             let today = current_timestamp_secs()
                 .in_tz("Asia/Shanghai")
@@ -664,8 +803,8 @@ async fn sign_daemon(
                     &mut login_info,
                     &mut last_login_info_refresh,
                 )
-                .await
-                .is_err()
+                .await?
+                .is_none()
                 {
                     break 'r#continue;
                 };
@@ -683,12 +822,12 @@ async fn sign_daemon(
                     rest = rest_;
                     rest_tieba_sign_result = rest_tieba_sign_result_;
                     this_turn_not_to_sign.append(&mut this_turn_not_to_sign_);
-                    if let Ok(f) = check_and_refresh_login_info(
+                    if let Some(f) = check_and_refresh_login_info(
                         &session,
                         &mut login_info,
                         &mut last_login_info_refresh,
                     )
-                    .await
+                    .await?
                     {
                         freshen = f;
                         if f {
@@ -708,7 +847,7 @@ async fn sign_daemon(
                         rest.0.iter().map(|t| &t.name).collect::<Vec<_>>()
                     );
                 }
-                match (mailer, session.config.sign_result_send_to().resolve(None)) {
+                match (mailer, send_to) {
                     (Some(mailer), Some(send_to)) => {
                         let mut failure_msgs = Vec::new();
                         for (tieba, result) in rest
