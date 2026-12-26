@@ -55,7 +55,7 @@ impl EMailer {
                     uname.0.len()
                 )
             })
-            .unwrap_or("no-replay@sl.server".parse().expect("字面值构建失败。"));
+            .unwrap_or("no-reply@sl.server".parse().expect("字面值构建失败。"));
         let cred = Credentials::new(uname.0.clone(), password.0);
         Ok(Self {
             sender_addr,
