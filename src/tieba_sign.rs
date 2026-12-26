@@ -534,7 +534,7 @@ impl TiebaSignDaemon {
     pub async fn run(
         config: TiebaSignConfig,
         emailer: actix_web::web::Data<Option<EMailer>>,
-    ) -> Result<Self, Error> {
+    ) -> Self {
         let token = tokio_util::sync::CancellationToken::new();
         let cloned_token = token.clone();
         let join_handle = tokio::spawn(async move {
@@ -548,10 +548,10 @@ impl TiebaSignDaemon {
                 }
             }
         });
-        Ok(Self {
+        Self {
             task: join_handle,
             cancellation: token,
-        })
+        }
     }
 }
 

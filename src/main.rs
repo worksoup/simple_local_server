@@ -114,7 +114,9 @@ async fn main() -> anyhow::Result<()> {
     .bind(addr)?
     .run()
     .await?;
+    if let Some(tieba_sign_daemon) = tieba_sign_daemon {
+        tieba_sign_daemon.stop().await;
+    }
     drop(logger);
-    drop(tieba_sign_daemon);
     Ok(())
 }
