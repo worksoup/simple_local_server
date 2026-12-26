@@ -78,11 +78,12 @@ async fn main() -> anyhow::Result<()> {
             panic!()
         }
     });
-    let config = toml::from_str(&config).expect("无法解析配置文件");
+    let config: SummaryConfig = toml::from_str(&config).expect("无法解析配置文件");
+    let logger = logger.init_global(config.log_dir.as_ref());
     tracing::info!("以`{config:?}`为配置启动。");
     let SummaryConfig {
         addr,
-        log_dir,
+        log_dir: _,
         tracker_list_config,
         email_account,
         tieba_sign_config,
@@ -100,11 +101,6 @@ async fn main() -> anyhow::Result<()> {
     } else {
         tracing::warn!("未配置贴吧签到服务。");
         None
-    };
-    let logger = if let Some(log_dir) = &log_dir {
-        logger.set_log_dir(log_dir)
-    } else {
-        Err(logger)
     };
     let tracker_list_config = web::Data::new(tracker_list_config);
     let tracker_list_state = web::Data::new(tracker_merger::State::new(&tracker_list_config));
